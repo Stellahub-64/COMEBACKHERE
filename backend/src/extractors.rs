@@ -1,12 +1,11 @@
 use axum::{
     async_trait,
-    extract::{ConnectInfo, FromRequest, Request},
+    extract::{FromRequest, Request},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
 use serde::de::DeserializeOwned;
-use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::types::ErrorResponse;
@@ -101,11 +100,15 @@ where
         // Reject early when the Content-Type header is not application/json.
         // Axum's Json extractor already does this, but we surface a structured
         // error body instead of the plain-text default rejection.
-        let content_type = req
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
+        // A non-UTF-8 header value cannot be a valid media type, so it gets a
+        // precise typed rejection instead of falling through to the generic
+        // "must be JSON" error below.
+        let content_type = match req.headers().get(header::CONTENT_TYPE) {
+            None => "",
+            Some(value) => value
+                .to_str()
+                .map_err(|_| unprocessable("Invalid Content-Type header"))?,
+        };
 
         if content_type.len() > MAX_HEADER_VALUE_LEN {
             return Err(unprocessable("Content-Type header is too long"));
@@ -448,16 +451,8 @@ impl RateLimitKey {
     }
 }
 
-/// Explicit configuration of which peers are trusted to set forwarding headers.
-///
-/// `X-Forwarded-For` is only honoured when the *direct* connection peer is one
-/// of the configured trusted proxies. Forwarded headers from any other peer are
-/// ignored and the direct connection IP is used instead, so a client cannot
-/// spoof its source address to influence client-IP or rate-limit decisions.
-#[derive(Debug, Clone, Default)]
-pub struct TrustedProxies {
-    trusted: Vec<IpAddr>,
-}
+/// The live trusted-proxy configuration used by the rate limiter lives in the
+/// crate root (`crate::TrustedProxies`); no duplicate is kept here.
 
 #[cfg(test)]
 mod tests {
@@ -477,7 +472,7 @@ mod tests {
             .method("POST")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body.to_string()))
-            .unwrap()
+            .expect("test request must build")
     }
 
     async fn extract(req: Request) -> Result<ValidatedBody<Sample>, Response> {
@@ -496,7 +491,7 @@ mod tests {
             .method("POST")
             .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
             .body(Body::from(r#"{"name":"ok"}"#))
-            .unwrap();
+            .expect("test request must build");
         assert!(extract(req).await.is_ok());
     }
 
@@ -505,7 +500,7 @@ mod tests {
         let req = HttpRequest::builder()
             .method("POST")
             .body(Body::from(r#"{"name":"ok"}"#))
-            .unwrap();
+            .expect("test request must build");
         let err = extract(req).await.unwrap_err();
         assert_eq!(err.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
@@ -516,7 +511,7 @@ mod tests {
             .method("POST")
             .header(header::CONTENT_TYPE, "text/plain")
             .body(Body::from(r#"{"name":"ok"}"#))
-            .unwrap();
+            .expect("test request must build");
         let err = extract(req).await.unwrap_err();
         assert_eq!(err.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
@@ -534,7 +529,7 @@ mod tests {
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::CONTENT_LENGTH, (MAX_PAYLOAD_SIZE + 1).to_string())
             .body(Body::from(r#"{"name":"ok"}"#))
-            .unwrap();
+            .expect("test request must build");
         let err = extract(req).await.unwrap_err();
         assert_eq!(err.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
@@ -546,7 +541,7 @@ mod tests {
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::CONTENT_LENGTH, "not-a-number")
             .body(Body::from(r#"{"name":"ok"}"#))
-            .unwrap();
+            .expect("test request must build");
         let err = extract(req).await.unwrap_err();
         assert_eq!(err.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
@@ -559,7 +554,7 @@ mod tests {
             .method("POST")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(big))
-            .unwrap();
+            .expect("test request must build");
         let err = extract(req).await.unwrap_err();
         assert_eq!(err.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
@@ -569,6 +564,33 @@ mod tests {
         let big = format!(r#"{{"name":"{}"}}"#, "a".repeat(MAX_FIELD_LEN + 1));
         let err = extract(json_request(&big)).await.unwrap_err();
         assert_eq!(err.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn rejects_non_utf8_content_type_header() {
+        // A header value that is not valid UTF-8 cannot be a media type; the
+        // extractor must return the deterministic typed rejection for an
+        // invalid Content-Type header instead of panicking or masking it with
+        // the generic "must be JSON" error.
+        let invalid_value = axum::http::HeaderValue::from_bytes(&[0xFF, 0xFE])
+            .expect("opaque header bytes must be representable");
+        let mut req = json_request(r#"{"name":"ok"}"#);
+        req.headers_mut()
+            .insert(header::CONTENT_TYPE, invalid_value);
+
+        let err = extract(req).await.expect_err("non-UTF-8 Content-Type must be rejected");
+        assert_eq!(err.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[test]
+    fn pre_epoch_timestamps_saturate_to_zero() {
+        // Timestamps before the Unix epoch cannot be represented as unsigned
+        // seconds; serialisation must saturate deterministically instead of
+        // panicking or wrapping.
+        assert_eq!(
+            system_time_to_unix(SystemTime::UNIX_EPOCH - Duration::from_secs(10)),
+            0
+        );
     }
 
     #[test]
