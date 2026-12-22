@@ -49,6 +49,24 @@ fn payload_too_large() -> Response {
         .into_response()
 }
 
+/// Typed fail-closed rejection used when the configured payload cap cannot be
+/// represented in the platform's `usize` width. Returning this deterministic
+/// bounds error prevents a truncated limit from silently admitting oversized
+/// request bodies.
+fn payload_limit_unrepresentable() -> Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(ErrorResponse {
+            error: format!(
+                "Configured payload limit {} exceeds platform addressable body size",
+                MAX_PAYLOAD_SIZE
+            ),
+            code: Some(500),
+        }),
+    )
+        .into_response()
+}
+
 /// A shared body extractor that wraps Axum's [`Json`] extractor and emits a
 /// consistent `422 Unprocessable Entity` error shape when the request body is
 /// missing, not JSON, or fails to deserialise. Also validates the payload size.
@@ -130,8 +148,14 @@ where
 
         // Enforce the size limit on the streamed body as well, since a client
         // may omit or understate Content-Length (e.g. chunked transfer).
+        // The u64 cap is converted to the platform's usize width fallibly: a
+        // target that cannot represent the limit fails closed with the typed
+        // bounds rejection rather than truncating the cap.
+        let max_payload_bytes = usize::try_from(MAX_PAYLOAD_SIZE)
+            .map_err(|_| payload_limit_unrepresentable())?;
+
         let (parts, body) = req.into_parts();
-        let bytes = axum::body::to_bytes(body, MAX_PAYLOAD_SIZE as usize)
+        let bytes = axum::body::to_bytes(body, max_payload_bytes)
             .await
             .map_err(|_| payload_too_large())?;
 
@@ -549,7 +573,10 @@ mod tests {
     #[tokio::test]
     async fn rejects_oversized_streamed_body() {
         // No Content-Length: the streamed body must still be bounded.
-        let big = format!(r#"{{"name":"{}"}}"#, "a".repeat(MAX_PAYLOAD_SIZE as usize + 1));
+        let big = format!(
+            r#"{{"name":"{}"}}"#,
+            "a".repeat(usize::try_from(MAX_PAYLOAD_SIZE).expect("payload cap must fit usize") + 1)
+        );
         let req = HttpRequest::builder()
             .method("POST")
             .header(header::CONTENT_TYPE, "application/json")
@@ -564,6 +591,73 @@ mod tests {
         let big = format!(r#"{{"name":"{}"}}"#, "a".repeat(MAX_FIELD_LEN + 1));
         let err = extract(json_request(&big)).await.unwrap_err();
         assert_eq!(err.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn accepts_content_length_zero() {
+        let req = HttpRequest::builder()
+            .method("POST")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_LENGTH, "0")
+            .body(Body::from(r#"{"name":"ok"}"#))
+            .expect("test request must build");
+        let result = extract(req).await;
+        assert!(result.is_ok(), "zero Content-Length must be accepted");
+    }
+
+    #[tokio::test]
+    async fn accepts_content_length_exactly_at_limit() {
+        // Exactly at the cap: not oversized, so it must not be rejected as 413.
+        let req = HttpRequest::builder()
+            .method("POST")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_LENGTH, MAX_PAYLOAD_SIZE.to_string())
+            .body(Body::from(r#"{"name":"ok"}"#))
+            .expect("test request must build");
+        let result = extract(req).await;
+        assert!(result.is_ok(), "payload at the exact limit must be accepted");
+    }
+
+    #[tokio::test]
+    async fn rejects_content_length_u32_and_i64_max_as_oversized() {
+        for raw in [u32::MAX.to_string(), i64::MAX.to_string(), u64::MAX.to_string()] {
+            let req = HttpRequest::builder()
+                .method("POST")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CONTENT_LENGTH, raw)
+                .body(Body::from(r#"{"name":"ok"}"#))
+                .expect("test request must build");
+            let err = extract(req)
+                .await
+                .expect_err("oversized Content-Length must be rejected");
+            assert_eq!(err.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_out_of_range_content_length_as_invalid() {
+        // u64::MAX + 1 cannot be parsed as a u64 length; it must fail closed
+        // with the typed invalid-header rejection, never wrap or truncate.
+        let req = HttpRequest::builder()
+            .method("POST")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_LENGTH, "18446744073709551616")
+            .body(Body::from(r#"{"name":"ok"}"#))
+            .expect("test request must build");
+        let err = extract(req)
+            .await
+            .expect_err("out-of-range Content-Length must be rejected");
+        assert_eq!(err.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[test]
+    fn payload_cap_converts_losslessly_to_usize() {
+        // On platforms whose usize width cannot represent the configured cap,
+        // the extractor fails closed; here we assert the current platform
+        // converts the cap without truncation.
+        let converted = usize::try_from(MAX_PAYLOAD_SIZE)
+            .expect("payload cap must convert to usize on this platform");
+        assert_eq!(converted as u64, MAX_PAYLOAD_SIZE);
     }
 
     #[tokio::test]
